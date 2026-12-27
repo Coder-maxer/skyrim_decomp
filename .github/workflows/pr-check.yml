@@ -46,6 +46,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # Seed from check.yml's daily main-only git-history cache (read-only; never .git/config).
+      - id: day
+        run: echo "id=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - id: gitcache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .git/objects
+            .git/refs
+          key: git-history-${{ steps.day.outputs.id }}
+          restore-keys: git-history-
+      - if: steps.gitcache.outputs.cache-matched-key != ''
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+          if git rev-parse --verify -q refs/remotes/origin/main >/dev/null; then
+            git update-ref refs/heads/seed refs/remotes/origin/main
+            git symbolic-ref HEAD refs/heads/seed
+          else
+            rm -rf .git
+          fi
       # Trusted tools come from the base revision; the PR head is only read as data.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -84,6 +105,32 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 35
     steps:
+      # Seed from check.yml's daily main-only git-history cache (read-only; never .git/config).
+      - id: day
+        shell: pwsh
+        run: |
+          $id = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+          "id=$id" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - id: gitcache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .git/objects
+            .git/refs
+          key: git-history-${{ steps.day.outputs.id }}
+          restore-keys: git-history-
+      - if: steps.gitcache.outputs.cache-matched-key != ''
+        shell: pwsh
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY"
+          git rev-parse --verify -q refs/remotes/origin/main | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            git update-ref refs/heads/seed refs/remotes/origin/main
+            git symbolic-ref HEAD refs/heads/seed
+          } else {
+            Remove-Item -Recurse -Force .git
+          }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}
