@@ -9801,6 +9801,90 @@ class Bot:
             print(f'{stamp()} closed idle drafts: ' + ', '.join(f'#{n}' for n in drafts), flush=True)
         return result
 
+    def reconcile_claim_ledgers(self):
+        """Reconcile single-issue per-contributor claim ledgers and run the 24-hour legacy claim sunset."""
+        import claim_ledger
+        import claims
+        self.run(['git', 'fetch', '--quiet', 'origin', 'main'], cwd=self.tree)
+        gh = self.github_issues()
+        build_id = json.loads((self.tree / 'builds/target.json').read_text())['build_id']
+        public = claims.git_json(self.tree, 'origin/main')
+        matched_rvas = [int(f['rva']) for f in public.get('functions', ()) if f.get('status') == 'matched']
+        open_ledgers = []
+        for page in range(1, 21):
+            batch = gh.api(f'repos/{REPOSITORY}/issues?state=open&labels={claim_ledger.LEDGER_LABEL}'
+                           f'&per_page=100&page={page}')
+            if not isinstance(batch, list):
+                break
+            open_ledgers += [i for i in batch if isinstance(i, dict) and 'pull_request' not in i]
+            if len(batch) < 100:
+                break
+        open_prs = []
+        for page in range(1, 21):
+            batch = gh.api(f'repos/{REPOSITORY}/pulls?state=open&per_page=100&page={page}')
+            if not isinstance(batch, list):
+                break
+            open_prs += batch
+            if len(batch) < 100:
+                break
+
+        def list_comments(number):
+            out = []
+            for page in range(1, 11):
+                batch = gh.api(f'repos/{REPOSITORY}/issues/{number}/comments?per_page=100&page={page}')
+                if not isinstance(batch, list):
+                    break
+                out += batch
+                if len(batch) < 100:
+                    break
+            return out
+
+        def list_new_comments(number, last_id):
+            return [c for c in list_comments(number) if int(c.get('id') or 0) > last_id]
+
+        def edit_issue(number, body):
+            gh.run('issue', 'edit', number, '--repo', REPOSITORY, body=body)
+
+        def post_comment(number, body):
+            gh.comment(number, body)
+
+        def close_issue(number, body):
+            gh.close(number, body)
+
+        updated, changed, _results = claim_ledger.sync_ledgers(
+            open_ledgers, list_new_comments, edit_issue, open_prs, matched_rvas, build_id,
+            dry_run=self.dry_run,
+        )
+        ledger_by_owner = {k: led.issue_number for k, led in updated.items() if led.issue_number is not None}
+        legacy_issues = []
+        for page in range(1, 21):
+            batch = gh.api(f'repos/{REPOSITORY}/issues?state=open&per_page=100&page={page}')
+            if not isinstance(batch, list):
+                break
+            for item in batch:
+                if not isinstance(item, dict) or 'pull_request' in item:
+                    continue
+                if claim_ledger.is_ledger_issue(item):
+                    continue
+                if (item.get('title') or '').startswith('claim:'):
+                    legacy_issues.append(item)
+            if len(batch) < 100:
+                break
+        remaining = []
+        closed_dups = []
+        for item in legacy_issues:
+            owner = ((item.get('user') or {}).get('login') or '').casefold()
+            if owner in ledger_by_owner:
+                if not self.dry_run:
+                    close_issue(item['number'], claim_ledger.duplicate_claim_comment(ledger_by_owner[owner]))
+                closed_dups.append(item['number'])
+            else:
+                remaining.append(item)
+        sunset = claim_ledger.sunset_legacy_claims(
+            list_comments, post_comment, close_issue, remaining, dry_run=self.dry_run,
+        )
+        return dict(changed=changed, closed_duplicates=closed_dups, sunset=sunset)
+
     def refresh_rendering(self):
         """Publish the rendering milestone from main when the public progress inventory changes."""
         import render_inventory
@@ -12211,6 +12295,16 @@ def _housekeeping(bot, directory, due):
             except errors as exc:
                 print(f'{stamp()} comment retry: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
     if 'claims' in due:
+        if getattr(slot, 'config', {}).get('claim_ledger'):
+            try:
+                summary = slot.reconcile_claim_ledgers()
+                if summary['changed'] or summary['closed_duplicates'] or summary['sunset']['notified'] or summary['sunset']['closed']:
+                    print(f'{stamp()} claim ledger: changed={len(summary["changed"])} '
+                          f'dups={len(summary["closed_duplicates"])} '
+                          f'sunset_notified={len(summary["sunset"]["notified"])} '
+                          f'sunset_closed={len(summary["sunset"]["closed"])}', flush=True)
+            except errors + (RuntimeError,) as exc:
+                print(f'{stamp()} claim ledger: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
         try:
             matched, stale = slot.close_done_claims()
             for number in matched:
