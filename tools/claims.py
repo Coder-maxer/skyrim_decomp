@@ -45,6 +45,10 @@ RENEWAL = 'skyrim-claim-renewal-v1'
 DONE_COMMENT = 'All claimed functions are matched; closing.'
 LAPSED_COMMENT = ('Claim lapsed after 24 hours without progress, per the claims policy. '
                   'The same author must wait 24 hours before re-claiming these functions.')
+COOLDOWN_COMMENT = ('Closed: re-claim cooldown active. The same author closed an overlapping claim within the last '
+                    '24 hours and must wait 24 hours before re-claiming these functions.')
+CAP_COMMENT = (f'Closed: account claim limit exceeded (maximum {MAX_ACCOUNT_CLAIM_RVAS} RVAs across open claims '
+               'per account). Finish or release existing claims before opening new ones.')
 # The claims policy as one text, for claim issues and the claim command (docs/go.md, "Claims").
 CLAIM_RULES = ('This claim lapses after 24 hours without activity (a comment, an update or a linked pull request); '
                'anyone may then take it over. Functions in an open pull request that is not a draft stay claimed '
@@ -855,11 +859,13 @@ def lapsed(item, now=None):
 
 
 def sweep(gh, public, dry_run=False, now=None):
-    """Close every open claim that is finished or has lapsed. Returns (matched, lapsed) issue numbers.
+    """Close every open claim that is finished, lapsed, in re-claim cooldown, or over the per-account RVA cap.
+    Returns (matched, lapsed) issue numbers.
 
     A claim whose functions are all matched closes as done even when it is also silent; a silent claim
-    with unmatched functions closes as lapsed; a recently active claim with unmatched functions stays.
-    Claims are advisory, so closing only tidies the list; the single comment says why.
+    with unmatched functions closes as lapsed; an open claim opened by the same author within RECLAIM_COOLDOWN of
+    closing an overlapping claim closes as cooldown; a newer claim pushing an account over MAX_ACCOUNT_CLAIM_RVAS
+    closes as over-cap.
 
     The timeline is read for any uncompleted claim that looks lapsed or whose created_at is at least CLAIM_LAPSE old,
     so a non-owner comment or bot update that bumped GitHub's updated_at cannot hide a lapsed claim.
@@ -874,13 +880,44 @@ def sweep(gh, public, dry_run=False, now=None):
         created = item.get('created_at')
         return bool(created) and ref - stamp(created) >= CLAIM_LAPSE
 
-    done, stale = [], []
-    for item in gh.open_claims(with_activity=needs_timeline):
+    def order_key(item):
+        created = item.get('created_at')
+        return (stamp(created) if created else datetime.min.replace(tzinfo=timezone.utc), item['number'])
+
+    since = (ref - RECLAIM_COOLDOWN).isoformat()
+    recent_closed = []
+    try:
+        for page in range(1, 11):
+            batch = gh.api(f'repos/{REPO}/issues?state=closed&since={since}&per_page=100&page={page}')
+            if not isinstance(batch, list):
+                break
+            recent_closed += [r for r in batch if isinstance(r, dict) and r.get('state') == 'closed'
+                              and 'pull_request' not in r]
+            if len(batch) < 100:
+                break
+    except Exception:
+        recent_closed = []
+
+    done, stale, active_by_author = [], [], {}
+    items = sorted(gh.open_claims(with_activity=needs_timeline), key=order_key)
+    for item in items:
+        reason, bucket = None, None
         if completed(item, public):
             reason, bucket = DONE_COMMENT, done
         elif lapsed(item, now):
             reason, bucket = LAPSED_COMMENT, stale
         else:
+            author = (item.get('author') or '').casefold()
+            others = [r for r in recent_closed if r.get('number') != item['number']]
+            if author and reclaim_cooldown_conflicts(item['entries'], others, author, now=ref):
+                reason, bucket = COOLDOWN_COMMENT, stale
+            elif author:
+                seen = active_by_author.setdefault(author, [])
+                if merged_entry_count(seen + item['entries']) > MAX_ACCOUNT_CLAIM_RVAS:
+                    reason, bucket = CAP_COMMENT, stale
+                else:
+                    seen.extend(item['entries'])
+        if reason is None:
             continue
         if not dry_run:
             gh.close(item['number'], reason)

@@ -711,6 +711,31 @@ class ClaimsTests(unittest.TestCase):
         self.assertEqual(hits[0][2], [(0x1005, 0x1010)])
         self.assertEqual(claims.reclaim_cooldown_conflicts([(0x1005, 0x1020)], [recent], 'stranger', now=now), [])
 
+    def test_sweep_closes_manual_claim_over_1k_cap_and_in_cooldown(self):
+        now = datetime.now(timezone.utc)
+        old_open = dict(raw(1, entries=((0x1000, 0x13e8),), me='alice'),
+                        created_at=(now - timedelta(hours=3)).isoformat(), updated_at=now.isoformat())  # 1000 RVAs
+        over_cap = dict(raw(2, entries=((0x2000, 0x2001),), me='alice'),
+                        created_at=(now - timedelta(hours=1)).isoformat(), updated_at=now.isoformat())  # 1001st
+        cooldown_open = dict(raw(3, entries=((0x3000, 0x3001),), me='bob'),
+                             created_at=(now - timedelta(hours=1)).isoformat(), updated_at=now.isoformat())
+        cooldown_open['user'] = {'login': 'bob'}
+        recently_closed = dict(raw(4, entries=((0x3000, 0x3001),), me='bob'),
+                               state='closed', closed_at=(now - timedelta(hours=2)).isoformat())
+        recently_closed['user'] = {'login': 'bob'}
+        fake = FakeGh([old_open, over_cap, cooldown_open])
+        original = fake.run
+
+        def run(command, **kw):
+            if command[1] == 'api' and 'state=closed' in command[2]:
+                return subprocess.CompletedProcess(command, 0, json.dumps([recently_closed]), '')
+            return original(command, **kw)
+        fake.client = claims.GitHub(runner=run)
+        done, closed = claims.sweep(fake.client, self.matched_public(), now=now)
+        self.assertEqual((done, sorted(closed)), ([], [2, 3]))
+        self.assertEqual(self.closing_comment(fake, 2), claims.CAP_COMMENT)
+        self.assertEqual(self.closing_comment(fake, 3), claims.COOLDOWN_COMMENT)
+
 
 if __name__ == '__main__':
     unittest.main()
