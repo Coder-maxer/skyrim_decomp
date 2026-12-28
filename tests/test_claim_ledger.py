@@ -103,6 +103,71 @@ class ClaimLedgerTests(unittest.TestCase):
         self.assertEqual([(e.start, e.end, e.state) for e in updated['alice'].entries], [(0x1003, 0x1005, 'active')])
         self.assertEqual(results[0]['accepted'], [(0x1001, 0x1003)])
 
+    def test_sunset_legacy_claims_notifies_waits_then_closes(self):
+        legacy = {'number': 10, 'state': 'open', 'title': 'claim: sse 0x1000 (1 functions)', 'labels': []}
+        new_ledger = {'number': 11, 'state': 'open', 'title': 'claim: @alice',
+                      'labels': [{'name': cl.LEDGER_LABEL}]}
+        non_claim = {'number': 12, 'state': 'open', 'title': 'question: hi', 'labels': []}
+        comments, closed = {}, []
+
+        def list_comments(num):
+            return comments.get(num, [])
+
+        def post_comment(num, body):
+            comments.setdefault(num, []).append({'body': body})
+
+        def close_issue(num, body):
+            closed.append((num, body))
+
+        r1 = cl.sunset_legacy_claims(list_comments, post_comment, close_issue,
+                                     [legacy, new_ledger, non_claim], now=T0)
+        self.assertEqual(r1, {'notified': [10], 'waiting': [], 'closed': []})
+        self.assertEqual(closed, [])
+        self.assertIn(cl.SUNSET_MARKER, comments[10][0]['body'])
+
+        r2 = cl.sunset_legacy_claims(list_comments, post_comment, close_issue,
+                                     [legacy, new_ledger, non_claim], now=T0 + timedelta(hours=23))
+        self.assertEqual(r2, {'notified': [], 'waiting': [10], 'closed': []})
+        self.assertEqual(closed, [])
+
+        r3 = cl.sunset_legacy_claims(list_comments, post_comment, close_issue,
+                                     [legacy, new_ledger, non_claim], now=T0 + timedelta(hours=24))
+        self.assertEqual(r3, {'notified': [], 'waiting': [], 'closed': [10]})
+        self.assertEqual(closed, [(10, cl.SUNSET_CLOSED_COMMENT)])
+
+    def test_sync_ledgers_ignores_non_owner_commands_and_edits_only_changed(self):
+        alice_issue = {
+            'number': 100, 'state': 'open', 'title': 'claim: @alice',
+            'labels': [{'name': cl.LEDGER_LABEL}], 'user': {'login': 'alice'},
+            'body': cl.render_ledger(ledger('alice'), now=T0),
+        }
+        bob_issue = {
+            'number': 101, 'state': 'open', 'title': 'claim: @bob',
+            'labels': [{'name': cl.LEDGER_LABEL}], 'user': {'login': 'bob'},
+            'body': cl.render_ledger(ledger('bob'), now=T0),
+        }
+        edited = {}
+
+        def list_new(num, _last_id):
+            if num == 100:
+                return [
+                    {'id': 1, 'user': {'login': 'stranger'}, 'created_at': iso(T0),
+                     'body': cl.render_command('claim', BUILD, [(0x1000, 0x1001)])},
+                    {'id': 2, 'user': {'login': 'alice'}, 'created_at': iso(T0),
+                     'body': cl.render_command('claim', BUILD, [(0x2000, 0x2002)])},
+                ]
+            return []
+
+        updated, changed, results = cl.sync_ledgers(
+            [alice_issue, bob_issue], list_new, lambda n, b: edited.__setitem__(n, b),
+            open_prs=[], matched_rvas=[], build_id=BUILD, now=T0,
+        )
+        self.assertEqual(changed, ['alice'])
+        self.assertEqual(list(edited.keys()), [100])
+        self.assertEqual([(e.start, e.end) for e in updated['alice'].entries], [(0x2000, 0x2002)])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]['login'], 'alice')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -21,6 +21,12 @@ import claims
 
 LEDGER_LABEL = 'claim-ledger'
 LEDGER_MARKER = 'skyrim-claim-ledger-v1'
+SUNSET_MARKER = 'skyrim-claim-sunset-v1'
+SUNSET_RE = re.compile(r'<!--\s*skyrim-claim-sunset-v1\s+deadline=([0-9T:.\-+Z]+)\s*-->')
+SUNSET_CLOSED_COMMENT = (
+    'Closed: legacy multi-issue claim expired after its 24-hour migration notice. '
+    'Use your single `claim-ledger` issue (via `./sr claim` / `./sr release`) to continue.'
+)
 META_RE = re.compile(r'<!--\s*skyrim-claim-ledger-meta\s+last_comment_id=(\d+)\s*-->')
 CMD_RE = re.compile(
     r'<!--\s*skyrim-claim-cmd-v1\s+action=(claim|release)\s+build=([A-Za-z0-9._-]+)\s*-->'
@@ -408,3 +414,109 @@ def reconcile(ledgers, commands, open_prs, matched_rvas, build_id, now=None,
 
     changed = sorted(k for k, ledger in state.items() if _canonical_snapshot(ledger) != before[k])
     return state, changed, results
+
+
+def sunset_comment(deadline_iso):
+    """Notice posted once on each open legacy `claim:` issue during migration to single-issue ledgers."""
+    return (
+        f'<!-- {SUNSET_MARKER} deadline={deadline_iso} -->\n'
+        'This project is moving to **one `claim-ledger` issue per contributor** '
+        '(managed by the PR bot via `./sr claim` / `./sr release`).\n\n'
+        f'This legacy claim issue expires in 24 hours and will be closed automatically at `{deadline_iso}`. '
+        'Any functions covered by an open non-draft PR remain protected by that PR\'s `skyrim-claim-v1` block.'
+    )
+
+
+def parse_sunset_deadline(comments):
+    """Return the earliest valid sunset deadline timestamp found in `comments`, or None."""
+    for c in comments or ():
+        m = SUNSET_RE.search(c.get('body') or '')
+        if not m:
+            continue
+        try:
+            return _ts(m.group(1))
+        except ValueError:
+            continue
+    return None
+
+
+def is_ledger_issue(issue):
+    """True when `issue` carries the `claim-ledger` label."""
+    labels = issue.get('labels') or ()
+    return any(((lbl.get('name') if isinstance(lbl, dict) else lbl) or '').casefold() == LEDGER_LABEL
+               for lbl in labels)
+
+
+def sunset_legacy_claims(list_comments, post_comment, close_issue, open_issues, now=None,
+                         grace=CLAIM_LAPSE, dry_run=False):
+    """Notify open legacy `claim:` issues with a 24-hour sunset comment, and close those past their deadline.
+
+    Returns `{'notified': [num, ...], 'waiting': [num, ...], 'closed': [num, ...]}`.
+    Skips PRs, non-claim issues, and issues already carrying the `claim-ledger` label.
+    """
+    ref = now or datetime.now(timezone.utc)
+    deadline_iso = _iso(ref + grace)
+    notified, waiting, closed = [], [], []
+    for issue in open_issues or ():
+        if issue.get('pull_request') or issue.get('state', 'open') != 'open':
+            continue
+        if not (issue.get('title') or '').startswith('claim:'):
+            continue
+        if is_ledger_issue(issue):
+            continue
+        number = issue['number']
+        comments = list_comments(number)
+        deadline = parse_sunset_deadline(comments)
+        if deadline is None:
+            if not dry_run:
+                post_comment(number, sunset_comment(deadline_iso))
+            notified.append(number)
+        elif ref >= deadline:
+            if not dry_run:
+                close_issue(number, SUNSET_CLOSED_COMMENT)
+            closed.append(number)
+        else:
+            waiting.append(number)
+    return {'notified': notified, 'waiting': waiting, 'closed': closed}
+
+
+def duplicate_claim_comment(ledger_number):
+    return (
+        f'Closed: duplicate claim issue. Use your single `claim-ledger` issue (#{ledger_number}) '
+        'with `./sr claim` / `./sr release` instead.'
+    )
+
+
+def sync_ledgers(open_ledgers, list_new_comments, edit_issue, open_prs, matched_rvas, build_id,
+                 now=None, dry_run=False):
+    """Fetch new commands from each ledger issue, reconcile in memory, and rewrite only changed bodies.
+
+    Returns `(updated_ledgers, changed_logins, command_results)`.
+    """
+    ref = now or datetime.now(timezone.utc)
+    parsed = {}
+    commands = []
+    for issue in open_ledgers or ():
+        if issue.get('pull_request') or not is_ledger_issue(issue):
+            continue
+        login = ((issue.get('user') or {}).get('login') or '').strip()
+        if not login:
+            continue
+        led = parse_ledger(issue.get('body') or '', login=login, issue_number=issue['number'])
+        parsed[login.casefold()] = led
+        for c in list_new_comments(issue['number'], led.last_comment_id):
+            c_login = ((c.get('user') or c.get('actor') or {}).get('login') or '').strip()
+            if c_login.casefold() != login.casefold():
+                continue  # only the ledger owner may submit claim/release commands for their ledger
+            cmd = parse_command(c.get('body') or '', login=login,
+                                created_at=c.get('created_at') or _iso(ref),
+                                comment_id=c['id'])
+            if cmd is not None:
+                commands.append(cmd)
+    updated, changed, results = reconcile(parsed, commands, open_prs, matched_rvas, build_id, now=ref)
+    if not dry_run:
+        for key in changed:
+            led = updated[key]
+            if led.issue_number is not None:
+                edit_issue(led.issue_number, render_ledger(led, now=ref))
+    return updated, changed, results
