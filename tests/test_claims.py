@@ -736,6 +736,18 @@ class ClaimsTests(unittest.TestCase):
         self.assertEqual(self.closing_comment(fake, 2), claims.CAP_COMMENT)
         self.assertEqual(self.closing_comment(fake, 3), claims.COOLDOWN_COMMENT)
 
+    def test_sweep_closes_newer_manual_claim_overlapping_another_authors_active_claim(self):
+        now = datetime.now(timezone.utc)
+        first = dict(raw(1, entries=((0x1000, 0x1010),), me='alice'),
+                     created_at=(now - timedelta(hours=3)).isoformat(), updated_at=now.isoformat())
+        rival = dict(raw(2, entries=((0x1008, 0x1020),), me='bob'),
+                     created_at=(now - timedelta(hours=1)).isoformat(), updated_at=now.isoformat())
+        rival['user'] = {'login': 'bob'}
+        fake = FakeGh([first, rival])
+        done, closed = claims.sweep(fake.client, self.matched_public(), now=now)
+        self.assertEqual((done, closed), ([], [2]))
+        self.assertEqual(self.closing_comment(fake, 2), claims.OVERLAP_COMMENT)
+
 
 if __name__ == '__main__':
     unittest.main()

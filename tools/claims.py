@@ -49,6 +49,8 @@ COOLDOWN_COMMENT = ('Closed: re-claim cooldown active. The same author closed an
                     '24 hours and must wait 24 hours before re-claiming these functions.')
 CAP_COMMENT = (f'Closed: account claim limit exceeded (maximum {MAX_ACCOUNT_CLAIM_RVAS} RVAs across open claims '
                'per account). Finish or release existing claims before opening new ones.')
+OVERLAP_COMMENT = ('Closed: overlaps an older active claim from another contributor. Remove the overlapping functions '
+                   'or use `--skip-conflicts` when claiming.')
 # The claims policy as one text, for claim issues and the claim command (docs/go.md, "Claims").
 CLAIM_RULES = ('This claim lapses after 24 hours without activity (a comment, an update or a linked pull request); '
                'anyone may then take it over. Functions in an open pull request that is not a draft stay claimed '
@@ -911,6 +913,10 @@ def sweep(gh, public, dry_run=False, now=None):
             others = [r for r in recent_closed if r.get('number') != item['number']]
             if author and reclaim_cooldown_conflicts(item['entries'], others, author, now=ref):
                 reason, bucket = COOLDOWN_COMMENT, stale
+            elif author and any(ClaimIntervals(entries).overlaps(a, b)
+                                for other, entries in active_by_author.items() if other != author
+                                for a, b in item['entries']):
+                reason, bucket = OVERLAP_COMMENT, stale
             elif author:
                 seen = active_by_author.setdefault(author, [])
                 if merged_entry_count(seen + item['entries']) > MAX_ACCOUNT_CLAIM_RVAS:
