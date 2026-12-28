@@ -37,12 +37,14 @@ CLAIM_LAPSE = timedelta(hours=24)
 CLAIM_MIN_AGE = timedelta(minutes=15)
 CLAIM_FIRST_FROM_PR = 3214
 MAX_LINKED_CLAIMS = 20
+MAX_ACCOUNT_CLAIM_RVAS = 1000
+RECLAIM_COOLDOWN = timedelta(hours=24)
 CLAIM_LINK = re.compile(r'(?im)^[ \t>*-]*claims?:[ \t]*((?:#\d+[ \t,]*(?:and[ \t]+)?)+)')
 GIT_TIMEOUT = 300
 RENEWAL = 'skyrim-claim-renewal-v1'
 DONE_COMMENT = 'All claimed functions are matched; closing.'
-LAPSED_COMMENT = ('Claim lapsed after 24 hours without activity, per the claims policy. '
-                  'Reopen or claim again to continue.')
+LAPSED_COMMENT = ('Claim lapsed after 24 hours without progress, per the claims policy. '
+                  'The same author must wait 24 hours before re-claiming these functions.')
 # The claims policy as one text, for claim issues and the claim command (docs/go.md, "Claims").
 CLAIM_RULES = ('This claim lapses after 24 hours without activity (a comment, an update or a linked pull request); '
                'anyone may then take it over. Functions in an open pull request that is not a draft stay claimed '
@@ -796,6 +798,55 @@ def close_completed(gh, public, dry_run=False):
                 gh.close(item['number'], DONE_COMMENT)
             closed.append(item['number'])
     return closed
+
+
+def merged_entry_count(entries):
+    """Number of distinct RVAs covered by half-open `[start, end)` intervals."""
+    return sum(end - start for start, end in ClaimIntervals(entries).entries)
+
+
+def account_claim_entries(records, login, build=None):
+    """All open non-PR claim intervals owned by `login` (optionally filtered to `build`)."""
+    who = (login or '').casefold()
+    if not who:
+        return []
+    out = []
+    for item in records:
+        if item.get('pull_request'):
+            continue
+        if build and item.get('build_id') not in (None, build):
+            continue
+        owners = {(item.get('author') or '').casefold(), *(a.casefold() for a in (item.get('assignees') or ()))}
+        if who in owners:
+            out.extend(item.get('entries') or ())
+    return out
+
+
+def reclaim_cooldown_conflicts(entries, closed_claims, author, now=None, cooldown=RECLAIM_COOLDOWN):
+    """List of `(number, closed_at, overlapping_entries)` where `author` closed an overlapping claim within `cooldown`."""
+    who = (author or '').casefold()
+    if not who or not entries:
+        return []
+    ref = now or datetime.now(timezone.utc)
+    requested = ClaimIntervals(entries)
+    hits = []
+    for raw in closed_claims:
+        if raw.get('pull_request') or raw.get('state') != 'closed':
+            continue
+        if not (raw.get('title') or '').startswith('claim:'):
+            continue
+        closed_at = raw.get('closed_at')
+        if not closed_at or ref - stamp(closed_at) >= cooldown:
+            continue
+        item = parse_issue(raw)
+        owners = {(item.get('author') or '').casefold(), *(a.casefold() for a in (item.get('assignees') or ()))}
+        if who not in owners:
+            continue
+        overlap = [(max(a, c), min(b, d)) for a, b in requested.entries for c, d in item['entries']
+                   if a < d and c < b]
+        if overlap:
+            hits.append((item['number'], closed_at, overlap))
+    return hits
 
 
 def lapsed(item, now=None):

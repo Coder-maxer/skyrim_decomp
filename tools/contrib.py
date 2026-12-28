@@ -2939,6 +2939,27 @@ def cmd_claim(ctx, args):
     counts = {(a, b): bisect_left(known, b) - bisect_left(known, a) for a, b in entries}
     if not any(counts.values()):
         raise Stop(USAGE, 'the claim resolves to 0 functions; no issue was opened', f'{ctx.cli} next')
+    if me:
+        owned_entries = batch_claims.account_claim_entries(index.records, me, build=build)
+        total_rvas = batch_claims.merged_entry_count(owned_entries + entries)
+        if total_rvas > batch_claims.MAX_ACCOUNT_CLAIM_RVAS:
+            existing = batch_claims.merged_entry_count(owned_entries)
+            raise Stop(CLAIMED,
+                       f'account claim limit exceeded: {existing} currently claimed + new request = {total_rvas} '
+                       f'(limit {batch_claims.MAX_ACCOUNT_CLAIM_RVAS} RVAs)',
+                       'release or finish existing claims before claiming more')
+        try:
+            since = (datetime.now(timezone.utc) - batch_claims.RECLAIM_COOLDOWN).isoformat()
+            recent_closed = gh.api(f'repos/{gh.repo}/issues?state=closed&creator={me}&since={since}&per_page=100')
+        except (Offline, TypeError, ValueError):
+            recent_closed = []
+        cooldown_hits = batch_claims.reclaim_cooldown_conflicts(entries, recent_closed or [], me)
+        if cooldown_hits:
+            num, closed_at, _ = cooldown_hits[0]
+            raise Stop(CLAIMED,
+                       f're-claim cooldown: your claim #{num} closed at {closed_at}; wait 24 hours before '
+                       're-claiming the same functions',
+                       f'{ctx.cli} next')
     giveup_notice(ctx, addresses)
     plans = batch_claims.parts(build, entries, public, me, counts=counts)
     urls, links = [], []

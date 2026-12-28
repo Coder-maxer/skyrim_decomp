@@ -687,6 +687,30 @@ class ClaimsTests(unittest.TestCase):
         issue['claim_takeovers'] = [(0x2000, 0x2100)]
         self.assertEqual(claims.parse_issue(issue)['entries'], [(0x1000, 0x1100)])
 
+    def test_account_claim_rva_count_deduplicates_and_excludes_prs(self):
+        r1 = claims.parse_issue(raw(1, entries=((0x1000, 0x1200),), me='alice'))
+        r2 = claims.parse_issue(raw(2, entries=((0x1100, 0x1300),), me='alice'))
+        pr = dict(claims.parse_issue(raw(3, entries=((0x2000, 0x2500),), me='alice')), pull_request={'url': 'u'})
+        other = claims.parse_issue(raw(4, entries=((0x3000, 0x3500),), me='bob'))
+        other['user'] = {'login': 'bob'}
+        other['author'] = 'bob'
+        owned = claims.account_claim_entries([r1, r2, pr, other], 'alice', build=BUILD)
+        self.assertEqual(claims.merged_entry_count(owned), 0x300)
+        self.assertEqual(claims.MAX_ACCOUNT_CLAIM_RVAS, 1000)
+
+    def test_reclaim_cooldown_blocks_same_author_for_24_hours(self):
+        now = datetime.now(timezone.utc)
+        recent = dict(raw(10, entries=((0x1000, 0x1010),), me='alice'),
+                      state='closed', closed_at=(now - timedelta(hours=2)).isoformat())
+        expired = dict(raw(11, entries=((0x2000, 0x2010),), me='alice'),
+                       state='closed', closed_at=(now - timedelta(hours=25)).isoformat())
+        hits = claims.reclaim_cooldown_conflicts([(0x1005, 0x1020), (0x2000, 0x2005)],
+                                                 [recent, expired], 'alice', now=now)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][0], 10)
+        self.assertEqual(hits[0][2], [(0x1005, 0x1010)])
+        self.assertEqual(claims.reclaim_cooldown_conflicts([(0x1005, 0x1020)], [recent], 'stranger', now=now), [])
+
 
 if __name__ == '__main__':
     unittest.main()
