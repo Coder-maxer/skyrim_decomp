@@ -165,7 +165,8 @@ class ClaimsTests(unittest.TestCase):
         start = claims.parse_issue(claim)['entries'][0][0]
 
         def check(taken):
-            return claims.prior_claim_problems([start], build, login, 'Claim: #1', {1: claim},
+            body = f'Claim: #1\n\n```text\nskyrim-claim-v1 {build}\n0x{start:x}\n```\n'
+            return claims.prior_claim_problems([start], build, login, body, {1: claim},
                                                opened_at=claim['created_at'].replace('+00:00', '+00:00'),
                                                min_age=timedelta(0), taken=taken)
         claim['created_at'] = (datetime.now(timezone.utc) - timedelta(hours=40)).isoformat()
@@ -222,13 +223,15 @@ class ClaimsTests(unittest.TestCase):
 
     def test_comment_and_linked_pr_extend_lapse(self):
         issue = raw(old=True)
+        old = issue['updated_at']
         def api(_):
             return [{'event': 'cross-referenced', 'created_at': issue['updated_at'],
                      'source': {'issue': {'pull_request': {}, 'state': 'open', 'user': {'login': 'creator'},
                                           'updated_at': NOW}}}]
-        # The presence of pull_request identifies a PR even when its payload is empty.
+        # Cross-referenced PRs never extend the whole claim issue; the PR holds only its own skyrim-claim-v1 RVAs.
         issue['updated_at'] = claims.activity(api, 'x/y', issue)
-        self.assertTrue(claims.live(claims.parse_issue(issue)))
+        self.assertEqual(issue['updated_at'], old)
+        self.assertFalse(claims.live(claims.parse_issue(issue)))
 
     def test_non_owner_comment_other_pr_and_closed_pr_do_not_extend_lapse(self):
         issue = raw(old=True)
@@ -263,7 +266,7 @@ class ClaimsTests(unittest.TestCase):
         event = {'event': 'cross-referenced', 'created_at': old,
                  'source': {'issue': {'pull_request': {'merged_at': merged}, 'state': 'closed',
                                       'user': {'login': 'creator'}, 'updated_at': NOW}}}
-        self.assertEqual(claims.activity(lambda _: [event], 'x/y', issue), merged)
+        self.assertEqual(claims.activity(lambda _: [event], 'x/y', issue), old)
 
     def test_sweep_closes_old_claim_bumped_by_non_owner_comment(self):
         issue = raw(1, old=True)
@@ -515,7 +518,7 @@ class ClaimsTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, json.dumps([fresh]), '')
             return original(command, **kw)
         fake.client = claims.GitHub(runner=run)
-        self.assertEqual(claims.sweep(fake.client, self.matched_public()), ([], []))
+        self.assertEqual(claims.sweep(fake.client, self.matched_public()), ([], [1]))
 
     def timeline_gh(self, rows, events):
         fake = FakeGh(rows)
@@ -539,7 +542,7 @@ class ClaimsTests(unittest.TestCase):
                   'source': {'issue': {'number': 40, 'pull_request': {}, 'state': 'open',
                                        'user': {'login': 'creator'}, 'updated_at': NOW}}}
         gh = self.timeline_gh([raw(1, old=True)], [linked])
-        self.assertEqual(claims.sweep(gh, self.matched_public()), ([], []))
+        self.assertEqual(claims.sweep(gh, self.matched_public()), ([], [1]))
 
     def test_a_claim_is_kept_only_while_an_open_pull_request_of_its_owner_links_it(self):
         def outcome(**change):
@@ -548,8 +551,8 @@ class ClaimsTests(unittest.TestCase):
                     'user': {'login': 'Creator'}, 'body': 'Some text\r\nClaim: #1\r\n', **change}
             event = {'event': 'cross-referenced', 'created_at': old, 'updated_at': old, 'source': {'issue': pull}}
             return claims.sweep(self.timeline_gh([raw(1, old=True)], [event]), self.matched_public())[1]
-        self.assertEqual(outcome(), [])
-        self.assertEqual(outcome(user={'login': 'other'}), [])  # the assignee
+        self.assertEqual(outcome(), [1])
+        self.assertEqual(outcome(user={'login': 'other'}), [1])
         self.assertEqual(outcome(state='closed'), [1])
         self.assertEqual(outcome(user={'login': 'someone-else'}), [1])
         self.assertEqual(outcome(user=None), [1])
@@ -566,7 +569,7 @@ class ClaimsTests(unittest.TestCase):
         event = {'event': 'cross-referenced', 'created_at': old, 'source': {'issue': pull}}
         gh = self.timeline_gh([raw(1, entries=((0x1000, 0x1001), (0x1020, 0x1021)), old=True)], [renewal, event])
         item, = gh.open_claims(with_activity=True)
-        self.assertEqual(claims.live_entries(item), item['entries'])
+        self.assertEqual(claims.live_entries(item), [])
 
     def test_sweep_reads_the_timeline_only_of_claims_that_look_lapsed(self):
         rows = [raw(1, old=True), raw(2, entries=((0x2000, 0x2001),)), raw(3, entries=((0x1020, 0x1021),), old=True)]

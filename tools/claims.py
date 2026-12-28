@@ -147,6 +147,8 @@ def prior_claim_problems(rvas, build, author, body, issues, opened_at=None, min_
         return ['the PR body has no `Claim: #<issue>` line linking the claim you opened before starting this work']
     if len(numbers) > MAX_LINKED_CLAIMS:
         return [f'the PR links {len(numbers)} claim issues; link at most {MAX_LINKED_CLAIMS}']
+    if not parse_issue(dict(number=0, body=body or ''))['entries']:
+        return ['the PR body has no `skyrim-claim-v1` block listing the functions in this PR (submit with `./sr submit`)']
     requested = entries if entries is not None else [(r, r + 1) for r in (rvas or ())]
     requested_intervals = ClaimIntervals(requested)
     count = sum(end - start for start, end in requested_intervals.entries)
@@ -310,13 +312,12 @@ def holds_claim(pull, raw):
 
 
 def activity(api, repo, raw):
-    """Comments and linked PR activity from the claimant also renew the containing claim.
+    """Read scoped renewals and takeover markers from a claim issue's timeline.
 
-    A claim whose own open PR links it counts as active now: the PR may wait longer than CLAIM_LAPSE for its review,
-    and nothing else holds the functions of a PR without a claim block. Only allowlisted owner actions extend the
-    lapse window: comments from others, cross-referenced PRs from others, closed-unmerged PRs (whose updated_at changes
-    when a bot closes them), and passive events such as mentions/labels/subscriptions do not renew the claim. For a
-    merged owner PR, merged_at (not post-merge updated_at) counts."""
+    Plain comments (such as "Still active." bumps) and cross-referenced pull requests never extend a whole claim
+    issue: an open PR protects only the RVAs in its own `skyrim-claim-v1` block (enforced by `prior_claim_problems`),
+    and untouched functions on the claim issue expire after CLAIM_LAPSE unless renewed per-RVA via
+    `skyrim-claim-renewal-v1`."""
     owners = _claim_owners(raw)
     updated = raw.get('created_at') if (raw.get('comments') and raw.get('created_at') and owners) else raw.get('updated_at')
     renewals, ordinary = [], []
@@ -350,38 +351,6 @@ def activity(api, repo, raw):
                 except (KeyError, TypeError, ValueError):
                     pass  # malformed renewal text cannot extend a claim
                 continue
-            kind = event.get('event')
-            linked = (event.get('source') or {}).get('issue') or {}
-            if kind == 'commented':
-                if not by_owner(event.get('actor') or event.get('user')):
-                    continue
-                dates = [event.get('updated_at'), event.get('created_at')]
-            elif kind == 'cross-referenced':
-                if 'pull_request' not in linked or not by_owner(linked.get('user')):
-                    continue
-                if linked.get('state') == 'closed':
-                    merged_at = (linked.get('pull_request') or {}).get('merged_at')
-                    if not merged_at:
-                        continue  # closed-unmerged PR (e.g. closed by the PR bot) must not renew the claim
-                    dates = [event.get('created_at'), merged_at]
-                else:
-                    dates = [event.get('updated_at'), event.get('created_at'), linked.get('updated_at')]
-                    if holds_claim(linked, raw):
-                        dates.append(datetime.now(timezone.utc).isoformat())
-            elif kind == 'renamed':
-                if MANAGED in (raw.get('body') or '') or not by_owner(event.get('actor') or event.get('user')):
-                    continue
-                dates = [event.get('updated_at'), event.get('created_at')]
-            elif kind == 'reopened':
-                if not by_owner(event.get('actor') or event.get('user')):
-                    continue
-                dates = [event.get('updated_at'), event.get('created_at')]
-            else:
-                continue  # passive/non-owner events (mentioned, subscribed, labeled, etc.) do not renew a claim
-            ordinary.extend(filter(None, dates))
-            for value in filter(None, dates):
-                if not updated or stamp(value) > stamp(updated):
-                    updated = value
         if len(events) < 100:
             if renewals:
                 first = min(renewals, key=lambda r: stamp(r['time']))
