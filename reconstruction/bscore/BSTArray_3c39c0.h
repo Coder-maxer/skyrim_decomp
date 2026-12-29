@@ -56,8 +56,12 @@
 // BSTArrayAllocatorFunctor: EXE_RTTI; as in the merged bscore/BSTArray_3aa130.h
 // CrashLogger calls the function of BSTArrayBase::MoveItems BSTArray::RemoveElements.
 // BSTArrayIterator, BSTArrayIterator::pCurrent, a_current: SIBLING(fo4-private@1b765c70, author-permission) STANDIN; as in the merged bsshader/ShadowSceneNode.h
-// BSTArrayBase::kNotFound, a_rhs, functor, BSTArrayAllocatorFunctor::_owner, BSTSmallArrayHeapAllocator::_heap, BSTSmallArrayHeapAllocator::QBuffer, a_functor, a_itemSize, a_allocSize, a_data, a_target, a_source, a_owner, a_item, a_index, a_freeMemory: GUESS(low)
+// BSTArrayHeapAllocator::QBuffer: SYMBOLS(tesv-2013-map); as in bscore/BSTArray_10da30.h
+// BSTArrayBase::kNotFound, BSTArrayBase::QSize, BSScrapArrayAllocator::QBuffer, a_rhs, functor, BSTArrayAllocatorFunctor::_owner, BSTSmallArrayHeapAllocator::_heap, BSTSmallArrayHeapAllocator::QBuffer, a_functor, a_itemSize, a_allocSize, a_data, a_target, a_source, a_owner, a_item, a_index, a_freeMemory: GUESS(low)
 // BSTSmallArrayHeapAllocator::_capacity, BSTSmallArrayHeapAllocator::_local, a_count, a_capacity, a_start: COMMUNITY(CharmedBaryon/CommonLibSSE-NG@b93280e, MIT)
+// BSTArray::AddAsRun: GUESS(low)
+// BSTArray::ConstructItems: SYMBOLS(tesv-2013-map); as in the merged BSTArray_3def40.h
+// Sibling source: momusdigital/f4_decomp@ac7151ed src/f4staging/f4blk_141e10000_e_o2.cpp:524 resembles BSTArray::ConstructItems (found by the origin check after drafting; not opened while drafting; nothing was adapted from it; CC0-1.0)
 #pragma once
 
 #include <cstddef>
@@ -102,6 +106,9 @@ public:
     bool          SetAllocSize(const IAllocatorFunctor& a_functor, std::uint32_t a_allocSize, std::uint32_t a_newSize, std::uint32_t a_itemSize);  // callee at 0xce0c10
     std::uint32_t AddUninitialized(const IAllocatorFunctor& a_functor, std::uint32_t a_allocSize, std::uint32_t a_itemSize);                 // callee at 0xce0a20
 
+    // How many elements the array holds.
+    std::uint32_t QSize() const { return _size; }
+
     std::uint32_t _size;  // 00
 };
 static_assert(sizeof(BSTArrayBase) == 0x4, "BSTArrayBase size");
@@ -112,6 +119,9 @@ class BSTArrayHeapAllocator
 public:
     BSTArrayHeapAllocator();   // callee at 0xce0cb0
     ~BSTArrayHeapAllocator();  // callee at 0xce0f30
+
+    // The storage.
+    void* QBuffer() const { return _data; }
 
     void Deallocate();  // callee at 0xce0ed0
 
@@ -126,6 +136,9 @@ class BSScrapArrayAllocator
 public:
     // Starts with no heap and no storage.
     BSScrapArrayAllocator() : _allocator(nullptr), _data(nullptr), _capacity(0) {}
+
+    // The storage.
+    void* QBuffer() const { return _data; }
 
     void Deallocate();  // callee at 0xce11f0
 
@@ -189,7 +202,7 @@ public:
     // Destroys the elements and gives the storage back, when there is any.
     ~BSTArray() { Clear(true); }
 
-    T*            QBuffer() const { return static_cast<T*>(this->_data); }
+    T*            QBuffer() const { return static_cast<T*>(Allocator::QBuffer()); }
     std::uint32_t QAllocSize() const { return this->_capacity; }
 
     T&       operator[](std::uint32_t a_index) { return QBuffer()[a_index]; }
@@ -247,6 +260,26 @@ public:
         if (index != kNotFound) {
             T* item = QBuffer() + index;
             new (item) T(a_item);
+        }
+        return index;
+    }
+
+    // Makes copies of an element in a run of empty places.
+    void ConstructItems(std::uint32_t a_start, std::uint32_t a_count, const T& a_item)
+    {
+        T* item = QBuffer() + a_start;
+        for (std::uint32_t i = 0; i < a_count; ++i) {
+            new (item) T(a_item);
+            ++item;
+        }
+    }
+
+    // Appends a copy of an element as Add does, but makes it as a run of one; the image has both forms.
+    std::uint32_t AddAsRun(const T& a_item)
+    {
+        const std::uint32_t index = AddUninitialized(BSTArrayAllocatorFunctor<Allocator>(this), QAllocSize(), sizeof(T));
+        if (index != kNotFound) {
+            ConstructItems(index, 1, a_item);
         }
         return index;
     }
@@ -333,8 +366,14 @@ public:
     // Starts empty.
     BSScrapArray() {}
 
+    // Starts empty with room for a number of elements.
+    explicit BSScrapArray(std::uint32_t a_capacity) : BSTArray<T, BSScrapArrayAllocator>(a_capacity) {}
+
     // Starts with a number of new elements and room for more.
     BSScrapArray(std::uint32_t a_reserveSize, std::uint32_t a_initialSize) : BSTArray<T, BSScrapArrayAllocator>(a_reserveSize, a_initialSize) {}
+
+    // The elements and the storage go in the destructor of BSTArray.
+    ~BSScrapArray() {}
 };
 static_assert(sizeof(BSScrapArray<void*>) == 0x20, "BSScrapArray size");
 
