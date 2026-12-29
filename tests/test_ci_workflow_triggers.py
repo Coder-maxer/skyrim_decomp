@@ -43,7 +43,7 @@ class PrCheckWorkflow(unittest.TestCase):
 
     def fetch_script(self, name):
         """The lines of the job's step that fetches the PR head."""
-        step = next(s for s in self.job(name).split('\n      - ') if 'fetch --no-tags --filter=tree:0' in s)
+        step = next(s for s in self.job(name).split('\n      - ') if 'fetch --no-tags --unshallow --filter=tree:0' in s)
         lines = [line.strip() for line in step.split('run: |\n', 1)[1].splitlines()]
         return [line for line in lines if line and not line.startswith('#')]
 
@@ -79,7 +79,9 @@ class PrCheckWorkflow(unittest.TestCase):
             (source / 'dropped').unlink()
             base = commit('main', edited='on main since')
             for name in ('scope', 'hash'):
-                self.assertIn('fetch --no-tags --filter=tree:0 origin ', self.job(name))
+                self.assertIn('fetch --depth=1 --no-tags origin ', self.job(name))
+                self.assertIn('fetch --no-tags --unshallow --filter=tree:0 origin ', self.job(name))
+                self.assertIn('sparse-checkout set tools data builds', self.job(name))
             # Test the exact fetch script against a local repo (rewriting the remote URL only).
             clone.mkdir()
             script = '\n'.join(
@@ -102,7 +104,9 @@ class PrCheckWorkflow(unittest.TestCase):
             if line.startswith('git '):
                 self.assertEqual(lines[i + 1], guard, f'missing guard after: {line}')
         self.assertIn('checkout --force --detach $env:BASE_SHA', ' '.join(lines))
-        self.assertIn('fetch --no-tags --filter=tree:0 origin $env:BASE_SHA $env:PR_HEAD', ' '.join(lines))
+        self.assertIn('fetch --depth=1 --no-tags origin $env:BASE_SHA', ' '.join(lines))
+        self.assertIn('fetch --no-tags --unshallow --filter=tree:0 origin $env:BASE_SHA $env:PR_HEAD', ' '.join(lines))
+        self.assertIn('sparse-checkout set tools data builds', ' '.join(lines))
         self.assertIn('python tools/ci_target_hash_check.py prepare ', self.job('hash'))
 
     def test_the_mapping_lane_replaces_scope_and_hash_for_a_mapping_only_pr(self):

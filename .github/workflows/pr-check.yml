@@ -42,13 +42,14 @@ jobs:
         run: python tools/mapping_check.py --base "$BASE_SHA" --head "$PR_HEAD"
   scope:
     needs: shape
-    if: needs.shape.outputs.mapping != 'true'
+    if: needs.shape.outputs.mapping != 'true' && needs.shape.outputs.tooling != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       # Trusted tools come from the base revision; the PR head is only read as data.
-      # Fetch only BASE_SHA and PR_HEAD commits (no other branches or historical trees/blobs),
-      # check out BASE_SHA, then batch-fetch only the diffed blobs for merge_base and PR_HEAD.
+      # Pull BASE_SHA's blobs in one non-promisor shallow pack, materialize only tools/data/builds
+      # in the working tree, then unshallow the commit graph (tree:0) to compute merge_base and
+      # batch-fetch only the diffed blobs for merge_base and PR_HEAD.
       - name: Fetch base, PR head and merge base
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -57,9 +58,12 @@ jobs:
         run: |
           git init -q .
           git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+          git sparse-checkout init --cone
+          git sparse-checkout set tools data builds
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags --filter=tree:0 origin "$BASE_SHA" "$PR_HEAD"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" checkout --force --detach "$BASE_SHA"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --depth=1 --no-tags origin "$BASE_SHA"
+          git checkout --force --detach "$BASE_SHA"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags --unshallow --filter=tree:0 origin "$BASE_SHA" "$PR_HEAD"
           merge_base=$(git merge-base "$BASE_SHA" "$PR_HEAD")
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" diff --no-renames --shortstat "$BASE_SHA" "$merge_base"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" diff --no-renames --shortstat "$merge_base" "$PR_HEAD"
@@ -91,10 +95,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git remote add origin "https://github.com/$env:GITHUB_REPOSITORY"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags --filter=tree:0 origin $env:BASE_SHA $env:PR_HEAD
+          git sparse-checkout init --cone
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" checkout --force --detach $env:BASE_SHA
+          git sparse-checkout set tools data builds
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --depth=1 --no-tags origin $env:BASE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git checkout --force --detach $env:BASE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags --unshallow --filter=tree:0 origin $env:BASE_SHA $env:PR_HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $mergeBase = git merge-base $env:BASE_SHA $env:PR_HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
