@@ -189,6 +189,16 @@ ACCOUNT_FAILURE = re.compile(r'credit|quota|rate.?limit|usage limit|insufficient
 CODEX_STDERR_TAIL = 5  # closing stderr lines searched for an account failure when codex printed no ERROR line
 
 
+def claim_sunset(value):
+    """When the old claim issues close, from an ISO date with its zone; None when unset. A bad one stops the start."""
+    if not (value or '').strip():
+        return None
+    when = datetime.datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+    if when.tzinfo is None:
+        raise ValueError('SR_CLAIM_SUNSET needs a time zone, for example 2027-01-03T17:00:00Z')
+    return when
+
+
 def review_chunk_size(value):
     """Functions per review call from `SR_REVIEW_CHUNK`, or None (the backend's own number) for anything but a number
     from 1 up."""
@@ -282,6 +292,7 @@ ROWS_RERUN_LIMIT = 3  # runs asked for one head because main published rows its 
 PROBE_TITLE = re.compile(r'pr-check run for the head of #(\d+)')
 PROBE_SWEEP_EVERY = 120  # seconds between closings of finished probe PRs
 CLAIM_SWEEP_EVERY = 3600  # seconds between closings of claim issues that are fully matched or lapsed
+LEDGER_EVERY = 300  # seconds between passes over the claim ledgers: a contributor waits this long for an answer
 RECORD_RETRY_WINDOW = 14 * 86400  # a merged PR whose records are still missing is retried for this long (#3580)
 COMMENT_RETRY_WINDOW = 3 * 86400  # a merged PR whose final comment is still missing is retried for this long
 LOST_MERGE_AGE = 3600  # seconds after a merge before a bot that did not see it takes it to be its own lost one
@@ -3870,6 +3881,8 @@ class Bot:
                             allow_self_review_v1=os.environ.get('SR_ALLOW_SELF_REVIEW_V1', '1') != '0',
                             require_self_review_coverage=os.environ.get('SR_REQUIRE_SELF_REVIEW_COVERAGE', '1') != '0',
                             review_workers=REVIEW_CHUNK_WORKERS, compare_workers=None, compare_timeout=5400,
+                            claim_ledgers=os.environ.get('SR_CLAIM_LEDGERS', '0') == '1',
+                            claim_sunset=claim_sunset(os.environ.get('SR_CLAIM_SUNSET')),
                             max_pr_files=os.environ.get('SR_MAX_PR_FILES', ''), hash_wait=1800, max_functions=MAX_FUNCTIONS),
                        **(config or {})}
         self.tree = self.work / 'tree'
@@ -9801,89 +9814,35 @@ class Bot:
             print(f'{stamp()} closed idle drafts: ' + ', '.join(f'#{n}' for n in drafts), flush=True)
         return result
 
-    def reconcile_claim_ledgers(self):
-        """Reconcile single-issue per-contributor claim ledgers and run the 24-hour legacy claim sunset."""
+    def sync_claim_ledgers(self):
+        """One pass over the claim ledgers (tools/claim_ledger.py). Returns its report."""
         import claim_ledger
-        import claims
-        self.run(['git', 'fetch', '--quiet', 'origin', 'main'], cwd=self.tree)
-        gh = self.github_issues()
-        build_id = json.loads((self.tree / 'builds/target.json').read_text())['build_id']
-        public = claims.git_json(self.tree, 'origin/main')
-        matched_rvas = [int(f['rva']) for f in public.get('functions', ()) if f.get('status') == 'matched']
-        open_ledgers = []
-        for page in range(1, 21):
-            batch = gh.api(f'repos/{REPOSITORY}/issues?state=open&labels={claim_ledger.LEDGER_LABEL}'
-                           f'&per_page=100&page={page}')
-            if not isinstance(batch, list):
-                break
-            open_ledgers += [i for i in batch if isinstance(i, dict) and 'pull_request' not in i]
-            if len(batch) < 100:
-                break
-        open_prs = []
-        for page in range(1, 21):
-            batch = gh.api(f'repos/{REPOSITORY}/pulls?state=open&per_page=100&page={page}')
-            if not isinstance(batch, list):
-                break
-            open_prs += batch
-            if len(batch) < 100:
-                break
+        build = json.loads((self.root / 'builds/target.json').read_text())['build_id']
+        starts = set()
 
-        def list_comments(number):
-            out = []
-            for page in range(1, 11):
-                batch = gh.api(f'repos/{REPOSITORY}/issues/{number}/comments?per_page=100&page={page}')
-                if not isinstance(batch, list):
-                    break
-                out += batch
-                if len(batch) < 100:
-                    break
-            return out
+        def matched():
+            self.run(['git', 'fetch', '--quiet', 'origin', 'main'], cwd=self.tree)
+            inventory = progress_io.loads(self.blobs('origin/main', ['data/progress.json'])['data/progress.json'])
+            # What `./sr claim` accepts: the inventory and the published target rows.
+            starts.update(fn['rva'] for fn in inventory['functions'] if fn['build_id'] == build)
+            names = self.run(['git', 'ls-tree', '--name-only', 'origin/main', 'data/target-hashes/'],
+                             cwd=self.tree).stdout.decode().split()
+            shards = [n for n in names if Path(n).name.startswith(f'{build}-part-') and n.endswith(('.json', '.thb'))]
+            for blob in self.blobs('origin/main', shards).values():
+                starts.update(rva for rva, _size, _extraction in target_hash_store.facts(blob))
+            return matched_rvas(inventory, build)
 
-        def list_new_comments(number, last_id):
-            return [c for c in list_comments(number) if int(c.get('id') or 0) > last_id]
+        def functions_of_pr(pr):
+            try:
+                units = self.self_review_expected(dict(number=pr['number'], headRefOid=pr['head']))
+            except (Stop, subprocess.SubprocessError, OSError, ValueError, KeyError) as exc:
+                print(f'{stamp()} claim ledgers: PR #{pr["number"]} could not be read, its description counts this '
+                      f'time: {exc}', file=sys.stderr, flush=True)
+                return starts
+            return {rva for rvas in units.values() for rva in rvas}
 
-        def edit_issue(number, body):
-            gh.run('issue', 'edit', number, '--repo', REPOSITORY, body=body)
-
-        def post_comment(number, body):
-            gh.comment(number, body)
-
-        def close_issue(number, body):
-            gh.close(number, body)
-
-        updated, changed, _results = claim_ledger.sync_ledgers(
-            open_ledgers, list_new_comments, edit_issue, open_prs, matched_rvas, build_id,
-            dry_run=self.dry_run,
-        )
-        ledger_by_owner = {k: led.issue_number for k, led in updated.items() if led.issue_number is not None}
-        legacy_issues = []
-        for page in range(1, 21):
-            batch = gh.api(f'repos/{REPOSITORY}/issues?state=open&per_page=100&page={page}')
-            if not isinstance(batch, list):
-                break
-            for item in batch:
-                if not isinstance(item, dict) or 'pull_request' in item:
-                    continue
-                if claim_ledger.is_ledger_issue(item):
-                    continue
-                if (item.get('title') or '').startswith('claim:'):
-                    legacy_issues.append(item)
-            if len(batch) < 100:
-                break
-        remaining = []
-        closed_dups = []
-        for item in legacy_issues:
-            owner = ((item.get('user') or {}).get('login') or '').casefold()
-            if owner in ledger_by_owner:
-                if not self.dry_run:
-                    close_issue(item['number'], claim_ledger.duplicate_claim_comment(ledger_by_owner[owner]))
-                closed_dups.append(item['number'])
-            else:
-                remaining.append(item)
-        sunset = claim_ledger.sunset_legacy_claims(
-            list_comments, post_comment, close_issue, remaining, dry_run=self.dry_run,
-        )
-        return dict(changed=changed, closed_duplicates=closed_dups, sunset=sunset)
+        return claim_ledger.sync(self.github_issues(), REPOSITORY, self.maintainers, matched, starts, build,
+                                 functions_of_pr, sunset=self.config['claim_sunset'])
 
     def refresh_rendering(self):
         """Publish the rendering milestone from main when the public progress inventory changes."""
@@ -12294,17 +12253,17 @@ def _housekeeping(bot, directory, due):
                     print(f'{stamp()} pr {number}: results comment posted on retry', flush=True)
             except errors as exc:
                 print(f'{stamp()} comment retry: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+    if 'ledgers' in due:
+        try:
+            report = slot.sync_claim_ledgers()
+            for line in report.pop('failed'):
+                print(f'{stamp()} claim ledger {line}', file=sys.stderr, flush=True)
+            if any(report.values()):
+                print(f'{stamp()} claim ledgers: ' + ', '.join(f'{len(v)} {k}' for k, v in report.items() if v),
+                      flush=True)
+        except errors + (RuntimeError,) as exc:
+            print(f'{stamp()} claim ledgers: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
     if 'claims' in due:
-        if getattr(slot, 'config', {}).get('claim_ledger'):
-            try:
-                summary = slot.reconcile_claim_ledgers()
-                if summary['changed'] or summary['closed_duplicates'] or summary['sunset']['notified'] or summary['sunset']['closed']:
-                    print(f'{stamp()} claim ledger: changed={len(summary["changed"])} '
-                          f'dups={len(summary["closed_duplicates"])} '
-                          f'sunset_notified={len(summary["sunset"]["notified"])} '
-                          f'sunset_closed={len(summary["sunset"]["closed"])}', flush=True)
-            except errors + (RuntimeError,) as exc:
-                print(f'{stamp()} claim ledger: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
         try:
             matched, stale = slot.close_done_claims()
             for number in matched:
@@ -12516,6 +12475,7 @@ def _poll(bot, interval, restart_after, workers, gh, sleep, rounds, refill_every
     refilled = None
     retried = None
     swept = None
+    ledgers_read = None
     probes = None
     maint = None  # the running housekeeping pass, if any
     last_turn = {}  # (number, head) -> the turn it last started, with `at_once`
@@ -12639,6 +12599,11 @@ def _poll(bot, interval, restart_after, workers, gh, sleep, rounds, refill_every
                 if not bot.dry_run and (retried is None or time.time() - retried >= RECORD_RETRY_EVERY):
                     retried = time.time()
                     due.append('records')
+                # Contributors wait for the answer, so the ledgers do not wait for a quiet moment.
+                if (bot.config.get('claim_ledgers') and not bot.dry_run
+                        and (ledgers_read is None or time.time() - ledgers_read >= LEDGER_EVERY)):
+                    ledgers_read = time.time()
+                    due.append('ledgers')
                 if idle and not bot.dry_run and (swept is None or time.time() - swept >= CLAIM_SWEEP_EVERY):
                     swept = time.time()
                     due.append('claims')

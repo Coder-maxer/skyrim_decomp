@@ -2858,28 +2858,6 @@ def claim_trim(ctx, args):
                 'released': [f'0x{a:x}' for a in released], 'local_rows_kept': foreign}, f'{ctx.cli} next'
 
 
-def find_or_create_ledger(gh, me, build):
-    """Return the issue number of `me`'s open `claim-ledger` issue, creating one if absent."""
-    import claim_ledger
-    rows = gh.api(f'repos/{gh.repo}/issues?state=open&labels={claim_ledger.LEDGER_LABEL}&creator={me}&per_page=100')
-    for row in rows or ():
-        if isinstance(row, dict) and 'pull_request' not in row and claim_ledger.is_ledger_issue(row):
-            return row['number'], row.get('html_url') or ''
-    title = f'claim: @{me} ({build})'
-    body = claim_ledger.render_ledger(claim_ledger.Ledger(login=me, build_id=build, entries=[]))
-    url = gh.create_issue(title, body, labels=[claim_ledger.LEDGER_LABEL])
-    return issue_number(url), url
-
-
-def post_ledger_command(gh, me, build, action, entries):
-    """Post a compact `claim`/`release` command comment on `me`'s single `claim-ledger` issue."""
-    import claim_ledger
-    number, url = find_or_create_ledger(gh, me, build)
-    body = claim_ledger.render_command(action, build, entries)
-    gh.comment(number, body)
-    return number, url
-
-
 def cmd_claim(ctx, args):
     if getattr(args, 'trim', None) is not None:
         return claim_trim(ctx, args)
